@@ -248,7 +248,7 @@ pub use header::{HeaderMap, HeaderName, HeaderValue};
 pub use subject::{Subject, SubjectError, ToSubject};
 
 mod auth;
-pub(crate) mod auth_utils;
+pub mod auth_utils;
 pub mod client;
 pub mod connection;
 mod connector;
