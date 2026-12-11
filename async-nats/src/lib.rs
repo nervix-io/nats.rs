@@ -732,6 +732,10 @@ impl ConnectionHandler {
             };
             match process.await {
                 ExitReason::Disconnected(err) => {
+                    if let Some(fault) = err.as_ref().and_then(ReceiveLimitExceeded::from_io) {
+                        self.connector.receive_limit_exceeded(fault);
+                        break;
+                    }
                     debug!(error = ?err, "disconnected");
                     if self.handle_disconnect().await.is_err() {
                         break;
@@ -1114,6 +1118,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
             ignore_discovered_servers: options.ignore_discovered_servers,
             retain_servers_order: options.retain_servers_order,
             read_buffer_capacity: options.read_buffer_capacity,
+            receive_limit: options.receive_limit.clone(),
             ordered_headers: options.ordered_headers,
             reconnect_delay_callback: options.reconnect_delay_callback,
             auth_callback: options.auth_callback,
@@ -1279,6 +1284,36 @@ pub async fn connect<A: ToServerAddrs>(addrs: A) -> Result<Client, ConnectError>
     connect_with_options(addrs, ConnectOptions::default()).await
 }
 
+/// An incoming frame cannot fit within the configured receive limit.
+///
+/// For an unfinished protocol line, `required` is the smallest size the full frame could have.
+/// For a message with a declared size it is the complete size of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveLimitExceeded {
+    /// The number of bytes the frame needs.
+    pub required: u128,
+    /// The client-side limit, in bytes.
+    pub maximum: usize,
+}
+
+impl ReceiveLimitExceeded {
+    pub(crate) fn from_io(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+impl Display for ReceiveLimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "incoming NATS frame requires {} bytes, exceeding the client limit of {} bytes",
+            self.required, self.maximum,
+        )
+    }
+}
+
+impl std::error::Error for ReceiveLimitExceeded {}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConnectErrorKind {
     /// Parsing the passed server address failed.
@@ -1297,6 +1332,8 @@ pub enum ConnectErrorKind {
     Io,
     /// Reached the maximum number of reconnects.
     MaxReconnects,
+    /// A frame read during the handshake exceeded the client receive limit.
+    ReceiveLimit(ReceiveLimitExceeded),
 }
 
 impl Display for ConnectErrorKind {
@@ -1310,6 +1347,7 @@ impl Display for ConnectErrorKind {
             Self::Tls => write!(f, "TLS error"),
             Self::Io => write!(f, "IO error"),
             Self::MaxReconnects => write!(f, "reached maximum number of reconnects"),
+            Self::ReceiveLimit(error) => error.fmt(f),
         }
     }
 }
@@ -1320,6 +1358,9 @@ pub type ConnectError = error::Error<ConnectErrorKind>;
 
 impl From<io::Error> for ConnectError {
     fn from(err: io::Error) -> Self {
+        if let Some(fault) = ReceiveLimitExceeded::from_io(&err) {
+            return ConnectError::new(ConnectErrorKind::ReceiveLimit(fault));
+        }
         ConnectError::with_source(ConnectErrorKind::Io, err)
     }
 }

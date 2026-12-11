@@ -32,14 +32,14 @@ use {
     tokio_websockets::WebSocketStream,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::trace;
 
 use crate::header::{HeaderMap, HeaderName, IntoHeaderValue};
 use crate::status::StatusCode;
 use crate::subject::Subject;
-use crate::{ClientOp, OversizedDelivery, ServerError, ServerOp, Statistics};
+use crate::{ClientOp, OversizedDelivery, ReceiveLimitExceeded, ServerError, ServerOp, Statistics};
 
 /// Soft limit for the amount of bytes in [`Connection::write_buf`]
 /// and [`Connection::flattened_writes`].
@@ -88,6 +88,7 @@ impl Display for State {
 pub(crate) struct Connection {
     pub(crate) stream: Box<dyn AsyncReadWrite>,
     read_buf: BytesMut,
+    max_receive_bytes: Option<NonZeroUsize>,
     discard_remaining: Option<usize>,
     write_buf: VecDeque<Bytes>,
     write_buf_len: usize,
@@ -108,6 +109,7 @@ impl Connection {
         Self {
             stream,
             read_buf: BytesMut::with_capacity(read_buffer_capacity),
+            max_receive_bytes: None,
             discard_remaining: None,
             write_buf: VecDeque::new(),
             write_buf_len: 0,
@@ -116,6 +118,22 @@ impl Connection {
             ordered_headers: false,
             statistics,
         }
+    }
+
+    pub(crate) fn with_receive_limit(mut self, maximum: Option<NonZeroUsize>) -> Self {
+        self.max_receive_bytes = maximum;
+        self
+    }
+
+    fn check_receive_length(maximum: Option<NonZeroUsize>, required: u128) -> io::Result<()> {
+        if let Some(maximum) = maximum {
+            let maximum = maximum.get();
+            if required > maximum as u128 {
+                let error = ReceiveLimitExceeded { required, maximum };
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if no more calls to [`Self::enqueue_write_op`] _should_ be made.
@@ -146,8 +164,14 @@ impl Connection {
         }
         let len = match memchr::memmem::find(&self.read_buf, b"\r\n") {
             Some(len) => len,
-            None => return Ok(None),
+            None => {
+                // An unfinished protocol line needs at least one more byte.
+                let required = self.read_buf.len() as u128 + 1;
+                Self::check_receive_length(self.max_receive_bytes, required)?;
+                return Ok(None);
+            }
         };
+        Self::check_receive_length(self.max_receive_bytes, len as u128 + 2)?;
 
         if self.read_buf.starts_with(b"+OK") {
             self.read_buf.advance(len + 2);
@@ -223,6 +247,11 @@ impl Connection {
                 .parse::<usize>()
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
+            // Fix the connection limit before considering a subscription's record policy.
+            Self::check_receive_length(
+                self.max_receive_bytes,
+                len as u128 + payload_len as u128 + 4,
+            )?;
             let length = Self::message_length(subject, reply_to, payload_len)?;
             if let (Some(reply), Some(limit)) = (reply_to, delivery_limit(sid)) {
                 if length > limit.get() {
@@ -341,6 +370,10 @@ impl Connection {
                 ));
             }
 
+            Self::check_receive_length(
+                self.max_receive_bytes,
+                len as u128 + total_len as u128 + 4,
+            )?;
             let length = Self::message_length(subject, reply_to, total_len)?;
             if let (Some(reply), Some(limit)) = (reply_to, delivery_limit(sid)) {
                 if length > limit.get() {
@@ -540,9 +573,31 @@ impl Connection {
                 return Poll::Ready(Ok(Some(op)));
             }
 
-            let read_buf = self.stream.read_buf(&mut self.read_buf);
-            tokio::pin!(read_buf);
-            return match read_buf.poll(cx) {
+            let read = match self.max_receive_bytes {
+                Some(maximum) => {
+                    let maximum = maximum.get();
+                    if self.read_buf.capacity() == self.read_buf.len()
+                        && !self.read_buf.try_reclaim(1)
+                    {
+                        // Do not let BytesMut's automatic doubling cross the configured bound.
+                        let capacity = self.read_buf.capacity().max(64).saturating_mul(2);
+                        let mut buffer = BytesMut::with_capacity(capacity.min(maximum));
+                        buffer.extend_from_slice(&self.read_buf);
+                        self.read_buf = buffer;
+                    }
+                    let remaining = maximum - self.read_buf.len();
+                    let mut buffer = (&mut self.read_buf).limit(remaining);
+                    let read = self.stream.read_buf(&mut buffer);
+                    tokio::pin!(read);
+                    read.poll(cx)
+                }
+                None => {
+                    let read = self.stream.read_buf(&mut self.read_buf);
+                    tokio::pin!(read);
+                    read.poll(cx)
+                }
+            };
+            return match read {
                 Poll::Pending => {
                     trace!("read operation pending");
                     Poll::Pending
@@ -969,6 +1024,155 @@ mod read_op {
         HeaderMap, OversizedDelivery, ServerError, ServerInfo, ServerOp, Statistics, StatusCode,
     };
     use tokio::io::{self, AsyncWriteExt};
+
+    #[test]
+    fn refuses_a_frame_above_the_connection_limit_from_its_line() {
+        for line in [
+            &b"MSG orders 1 inbox 91\r\n"[..],
+            &b"HMSG orders 1 inbox 15 91\r\n"[..],
+        ] {
+            let (stream, _server) = io::duplex(128);
+            let mut connection =
+                Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()));
+            connection.max_receive_bytes = NonZeroUsize::new(100);
+            connection.read_buf.extend_from_slice(line);
+            let error = connection
+                .try_read_op_with_limit(&|_| NonZeroUsize::new(64))
+                .expect_err("the client receive limit must win over a subscription's limit");
+            let fault = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<crate::ReceiveLimitExceeded>())
+                .expect("the driver reports both frame sizes");
+            assert_eq!(fault.maximum, 100);
+            assert_eq!(fault.required, line.len() as u128 + 91 + 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_limit_bounds_an_unfinished_line_and_accepts_an_exact_fit() {
+        let (stream, mut server) = io::duplex(128);
+        let maximum = NonZeroUsize::new(20).unwrap();
+        let mut connection = Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()))
+            .with_receive_limit(Some(maximum));
+
+        let frame = b"MSG orders 1 2\r\nok\r\n";
+        assert_eq!(frame.len(), maximum.get());
+        server.write_all(frame).await.unwrap();
+        let result = connection.read_op().await.unwrap();
+        assert!(matches!(result, Some(ServerOp::Message { payload, .. }) if payload == b"ok"[..]));
+
+        server.write_all(b"INFO xxxxxxxxxxxxxxx").await.unwrap();
+        let error = connection.read_op().await.unwrap_err();
+        let fault = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<crate::ReceiveLimitExceeded>()
+            .unwrap();
+        assert_eq!(fault.maximum, maximum.get());
+        assert_eq!(fault.required, maximum.get() as u128 + 1);
+        assert!(connection.read_buf.capacity() <= maximum.get());
+    }
+
+    #[tokio::test]
+    async fn a_broker_increase_cannot_raise_the_client_receive_limit() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (start, ready) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            stream
+                .get_mut()
+                .write_all(b"INFO {\"max_payload\":32}\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT "));
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "PING\r\n");
+            stream.get_mut().write_all(b"PONG\r\n").await.unwrap();
+            ready.await.unwrap();
+            stream
+                .get_mut()
+                .write_all(b"INFO {\"max_payload\":4096}\r\nMSG orders 1 256\r\n")
+                .await
+                .unwrap();
+            // A client which waits for the body will never close, because the broker does not send it.
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                assert_eq!(line, "PING\r\n");
+            }
+        });
+
+        let maximum = NonZeroUsize::new(128).unwrap();
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let client = crate::ConnectOptions::new()
+            .max_receive_bytes(maximum, move |error| exceeded.send(error).unwrap())
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap();
+        start.send(()).unwrap();
+
+        let fault = timeout(Duration::from_secs(5), violations.recv())
+            .await
+            .expect("the size line must end the client")
+            .expect("a typed limit violation must be reported");
+        assert_eq!(fault.maximum, 128);
+        assert_eq!(fault.required, 276);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must see the connection close")
+            .unwrap();
+        assert_eq!(client.connection_state(), super::State::Disconnected);
+        assert!(client.flush().await.is_err());
+        assert!(violations.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_handshake_is_covered_by_the_same_receive_limit() {
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let content = format!("INFO {{\"server_id\":\"{}\"}}\r\n", "x".repeat(128));
+            stream.write_all(content.as_bytes()).await.unwrap();
+        });
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let options = crate::ConnectOptions::new().max_receive_bytes(
+            NonZeroUsize::new(128).unwrap(),
+            move |error| {
+                exceeded.send(error).unwrap();
+            },
+        );
+        let error = options
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::ConnectErrorKind::ReceiveLimit(crate::ReceiveLimitExceeded {
+                maximum: 128,
+                required: 129,
+            })
+        );
+        assert_eq!(violations.recv().await.unwrap().maximum, 128);
+        assert!(violations.recv().await.is_none());
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn ok() {
