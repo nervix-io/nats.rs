@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::fmt::{self, Display, Write as _};
 use std::future::{self, Future};
 use std::io::IoSlice;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::str::{self, FromStr};
 use std::sync::atomic::Ordering;
@@ -38,7 +39,7 @@ use tracing::trace;
 use crate::header::{HeaderMap, HeaderName, IntoHeaderValue};
 use crate::status::StatusCode;
 use crate::subject::Subject;
-use crate::{ClientOp, ServerError, ServerOp, Statistics};
+use crate::{ClientOp, OversizedDelivery, ServerError, ServerOp, Statistics};
 
 /// Soft limit for the amount of bytes in [`Connection::write_buf`]
 /// and [`Connection::flattened_writes`].
@@ -87,6 +88,7 @@ impl Display for State {
 pub(crate) struct Connection {
     pub(crate) stream: Box<dyn AsyncReadWrite>,
     read_buf: BytesMut,
+    discard_remaining: Option<usize>,
     write_buf: VecDeque<Bytes>,
     write_buf_len: usize,
     flattened_writes: BytesMut,
@@ -106,6 +108,7 @@ impl Connection {
         Self {
             stream,
             read_buf: BytesMut::with_capacity(read_buffer_capacity),
+            discard_remaining: None,
             write_buf: VecDeque::new(),
             write_buf_len: 0,
             flattened_writes: BytesMut::new(),
@@ -134,7 +137,13 @@ impl Connection {
 
     /// Attempts to read a server operation from the read buffer.
     /// Returns `None` if there is not enough data to parse an entire operation.
-    pub(crate) fn try_read_op(&mut self) -> Result<Option<ServerOp>, io::Error> {
+    fn try_read_op_with_limit(
+        &mut self,
+        delivery_limit: &impl Fn(u64) -> Option<NonZeroUsize>,
+    ) -> io::Result<Option<ServerOp>> {
+        if !self.discard_delivery_body()? {
+            return Ok(None);
+        }
         let len = match memchr::memmem::find(&self.read_buf, b"\r\n") {
             Some(len) => len,
             None => return Ok(None),
@@ -214,15 +223,29 @@ impl Connection {
                 .parse::<usize>()
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
-            // Return early without advancing if there is not enough data read the entire
-            // message
-            if len + payload_len + 4 > self.read_buf.remaining() {
+            let length = Self::message_length(subject, reply_to, payload_len)?;
+            if let (Some(reply), Some(limit)) = (reply_to, delivery_limit(sid)) {
+                if length > limit.get() {
+                    let delivery = OversizedDelivery {
+                        subject: Subject::from(subject),
+                        reply: Subject::from(reply),
+                        header_bytes: 0,
+                        payload_bytes: payload_len,
+                        length,
+                        limit,
+                    };
+                    self.begin_discard(len, payload_len);
+                    return Ok(Some(ServerOp::Oversized { sid, delivery }));
+                }
+            }
+            if self
+                .read_buf
+                .len()
+                .checked_sub(len + 4)
+                .is_none_or(|read| read < payload_len)
+            {
                 return Ok(None);
             }
-
-            let length = payload_len
-                + reply_to.as_ref().map(|reply| reply.len()).unwrap_or(0)
-                + subject.len();
 
             let subject = Subject::from(subject);
             let reply = reply_to.map(Subject::from);
@@ -285,9 +308,6 @@ impl Connection {
                 }
             };
 
-            // Convert the slice into a subject
-            let subject = Subject::from(subject);
-
             // Parse the subject ID.
             let sid = sid.parse::<u64>().map_err(|_| {
                 io::Error::new(
@@ -295,9 +315,6 @@ impl Connection {
                     "cannot parse sid argument after HMSG",
                 )
             })?;
-
-            // Convert the slice into a subject.
-            let reply = reply_to.map(Subject::from);
 
             // Parse the number of payload bytes.
             let header_len = header_len.parse::<usize>().map_err(|_| {
@@ -324,10 +341,32 @@ impl Connection {
                 ));
             }
 
-            if len + total_len + 4 > self.read_buf.remaining() {
+            let length = Self::message_length(subject, reply_to, total_len)?;
+            if let (Some(reply), Some(limit)) = (reply_to, delivery_limit(sid)) {
+                if length > limit.get() {
+                    let delivery = OversizedDelivery {
+                        subject: Subject::from(subject),
+                        reply: Subject::from(reply),
+                        header_bytes: header_len,
+                        payload_bytes: total_len - header_len,
+                        length,
+                        limit,
+                    };
+                    self.begin_discard(len, total_len);
+                    return Ok(Some(ServerOp::Oversized { sid, delivery }));
+                }
+            }
+            if self
+                .read_buf
+                .len()
+                .checked_sub(len + 4)
+                .is_none_or(|read| read < total_len)
+            {
                 return Ok(None);
             }
 
+            let subject = Subject::from(subject);
+            let reply = reply_to.map(Subject::from);
             self.read_buf.advance(len + 2);
             let header = self.read_buf.split_to(header_len);
             let payload = self.read_buf.split_to(total_len - header_len).freeze();
@@ -418,7 +457,7 @@ impl Connection {
             );
 
             return Ok(Some(ServerOp::Message {
-                length: reply.as_ref().map_or(0, |reply| reply.len()) + subject.len() + total_len,
+                length,
                 sid,
                 reply,
                 subject,
@@ -441,8 +480,50 @@ impl Connection {
         ))
     }
 
+    #[cfg(test)]
+    fn try_read_op(&mut self) -> io::Result<Option<ServerOp>> {
+        self.try_read_op_with_limit(&|_| None)
+    }
+
+    fn message_length(subject: &str, reply: Option<&str>, body: usize) -> io::Result<usize> {
+        body.checked_add(subject.len())
+            .and_then(|length| length.checked_add(reply.map_or(0, str::len)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "message length overflows"))
+    }
+
+    fn begin_discard(&mut self, line_bytes: usize, body_bytes: usize) {
+        self.read_buf.advance(line_bytes + 2);
+        self.discard_remaining = Some(body_bytes);
+    }
+
+    /// Discards chunks as they arrive, storing only the outstanding count until the closing CRLF.
+    fn discard_delivery_body(&mut self) -> io::Result<bool> {
+        let Some(remaining) = self.discard_remaining.as_mut() else {
+            return Ok(true);
+        };
+        if self.read_buf.len() <= *remaining {
+            *remaining -= self.read_buf.len();
+            self.read_buf.clear();
+            return Ok(false);
+        }
+        self.read_buf.advance(*remaining);
+        *remaining = 0;
+        if self.read_buf.len() < 2 {
+            return Ok(false);
+        }
+        if &self.read_buf[..2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "oversized message is missing its closing CRLF",
+            ));
+        }
+        self.read_buf.advance(2);
+        self.discard_remaining = None;
+        Ok(true)
+    }
+
     pub(crate) fn read_op(&mut self) -> impl Future<Output = io::Result<Option<ServerOp>>> + '_ {
-        future::poll_fn(|cx| self.poll_read_op(cx))
+        future::poll_fn(|cx| self.poll_read_op(cx, &|_| None))
     }
 
     // TODO: do we want an custom error here?
@@ -451,9 +532,10 @@ impl Connection {
     pub(crate) fn poll_read_op(
         &mut self,
         cx: &mut Context<'_>,
+        delivery_limit: &impl Fn(u64) -> Option<NonZeroUsize>,
     ) -> Poll<io::Result<Option<ServerOp>>> {
         loop {
-            if let Some(op) = self.try_read_op()? {
+            if let Some(op) = self.try_read_op_with_limit(delivery_limit)? {
                 trace!(?op, "read operation completed");
                 return Poll::Ready(Ok(Some(op)));
             }
@@ -465,7 +547,9 @@ impl Connection {
                     trace!("read operation pending");
                     Poll::Pending
                 }
-                Poll::Ready(Ok(0)) if self.read_buf.is_empty() => {
+                Poll::Ready(Ok(0))
+                    if self.read_buf.is_empty() && self.discard_remaining.is_none() =>
+                {
                     trace!("read operation: empty buffer");
                     Poll::Ready(Ok(None))
                 }
@@ -877,10 +961,13 @@ where
 
 #[cfg(test)]
 mod read_op {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use super::Connection;
-    use crate::{HeaderMap, ServerError, ServerInfo, ServerOp, Statistics, StatusCode};
+    use crate::{
+        HeaderMap, OversizedDelivery, ServerError, ServerInfo, ServerOp, Statistics, StatusCode,
+    };
     use tokio::io::{self, AsyncWriteExt};
 
     #[tokio::test]
@@ -976,6 +1063,45 @@ mod read_op {
                 "something went wrong".into()
             )))
         );
+    }
+
+    #[tokio::test]
+    async fn discards_an_oversized_delivery_across_reads_without_losing_the_next_frame() {
+        let (stream, _) = io::duplex(64);
+        let mut connection = Connection::new(Box::new(stream), 64, Arc::new(Statistics::default()));
+        let ceiling = NonZeroUsize::new(16).unwrap();
+        let limit = |sid| (sid == 9).then_some(ceiling);
+        connection
+            .read_buf
+            .extend_from_slice(b"HMSG topic 9 ack 4 12\r\n");
+        assert_eq!(
+            connection.try_read_op_with_limit(&limit).unwrap(),
+            Some(ServerOp::Oversized {
+                sid: 9,
+                delivery: OversizedDelivery {
+                    subject: "topic".into(),
+                    reply: "ack".into(),
+                    header_bytes: 4,
+                    payload_bytes: 8,
+                    length: 20,
+                    limit: ceiling,
+                }
+            })
+        );
+
+        connection.read_buf.extend_from_slice(b"123456");
+        assert_eq!(connection.try_read_op_with_limit(&limit).unwrap(), None);
+        assert!(connection.read_buf.is_empty());
+        let chunk_capacity = connection.read_buf.capacity();
+        connection.read_buf.extend_from_slice(b"789ABC\r");
+        assert_eq!(connection.try_read_op_with_limit(&limit).unwrap(), None);
+        assert_eq!(&connection.read_buf[..], b"\r");
+        connection.read_buf.extend_from_slice(b"\nPING\r\n");
+        assert_eq!(
+            connection.try_read_op_with_limit(&limit).unwrap(),
+            Some(ServerOp::Ping)
+        );
+        assert!(connection.read_buf.capacity() <= chunk_capacity);
     }
 
     #[tokio::test]

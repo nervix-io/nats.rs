@@ -209,6 +209,7 @@ use std::future::Future;
 use std::iter;
 use std::mem;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::option;
 use std::pin::Pin;
 use std::slice;
@@ -279,7 +280,7 @@ pub mod status;
 pub mod subject;
 mod tls;
 
-pub use message::Message;
+pub use message::{BoundedDelivery, Message, OversizedDelivery};
 pub use status::StatusCode;
 
 /// Information sent by the server back to this client
@@ -363,6 +364,10 @@ pub(crate) enum ServerOp {
         description: Option<String>,
         length: usize,
     },
+    Oversized {
+        sid: u64,
+        delivery: OversizedDelivery,
+    },
 }
 
 /// An alias. This is done to avoid breaking changes
@@ -389,7 +394,7 @@ pub(crate) enum Command {
         sid: u64,
         subject: Subject,
         queue_group: Option<String>,
-        sender: mpsc::Sender<Message>,
+        sender: SubscriptionSender,
     },
     Unsubscribe {
         sid: u64,
@@ -437,10 +442,55 @@ pub(crate) enum ClientOp {
 #[derive(Debug)]
 struct Subscription {
     subject: Subject,
-    sender: mpsc::Sender<Message>,
+    sender: SubscriptionSender,
     queue_group: Option<String>,
     delivered: u64,
     max: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SubscriptionSender {
+    Plain(mpsc::Sender<Message>),
+    Bounded {
+        limit: NonZeroUsize,
+        sender: mpsc::Sender<BoundedDelivery>,
+    },
+}
+
+impl SubscriptionSender {
+    fn delivery_limit(&self) -> Option<NonZeroUsize> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Bounded { limit, .. } => Some(*limit),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(sender) => sender.is_closed(),
+            Self::Bounded { sender, .. } => sender.is_closed(),
+        }
+    }
+
+    fn try_send(&self, delivery: BoundedDelivery) -> Result<(), mpsc::error::TrySendError<()>> {
+        match (self, delivery) {
+            (Self::Plain(sender), BoundedDelivery::Message(message)) => {
+                sender.try_send(message).map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
+                    mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
+                })
+            }
+            (Self::Bounded { sender, .. }, delivery) => {
+                sender.try_send(delivery).map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
+                    mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
+                })
+            }
+            (Self::Plain(_), BoundedDelivery::Oversized(_)) => {
+                unreachable!("the reader only truncates deliveries for bounded subscriptions")
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -553,7 +603,14 @@ impl ConnectionHandler {
                 }
 
                 loop {
-                    match self.handler.connection.poll_read_op(cx) {
+                    let handler = &mut *self.handler;
+                    let subscriptions = &handler.subscriptions;
+                    let delivery_limit = |sid| {
+                        subscriptions
+                            .get(&sid)
+                            .and_then(|subscription| subscription.sender.delivery_limit())
+                    };
+                    match handler.connection.poll_read_op(cx, &delivery_limit) {
                         Poll::Pending => break,
                         Poll::Ready(Ok(Some(server_op))) => {
                             self.handler.handle_server_op(server_op);
@@ -733,70 +790,40 @@ impl ConnectionHandler {
                     .in_messages
                     .add(1, Ordering::Relaxed);
 
-                if let Some(subscription) = self.subscriptions.get_mut(&sid) {
-                    let message: Message = Message {
-                        subject,
-                        reply,
-                        payload,
-                        headers,
-                        status,
-                        description,
-                        length,
-                    };
-
-                    // if the channel for subscription was dropped, remove the
-                    // subscription from the map and unsubscribe.
-                    match subscription.sender.try_send(message) {
-                        Ok(_) => {
-                            subscription.delivered += 1;
-                            // if this `Subscription` has set `max` value, check if it
-                            // was reached. If yes, remove the `Subscription` and in
-                            // the result, `drop` the `sender` channel.
-                            if let Some(max) = subscription.max {
-                                if subscription.delivered.ge(&max) {
-                                    debug!("max messages reached for subscription {}", sid);
-                                    self.subscriptions.remove(&sid);
-                                }
-                            }
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            debug!("slow consumer detected for subscription {}", sid);
-                            self.connector
-                                .events_tx
-                                .try_send(Event::SlowConsumer(sid))
-                                .ok();
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            debug!("subscription {} channel closed", sid);
-                            self.subscriptions.remove(&sid);
-                            self.connection
-                                .enqueue_write_op(&ClientOp::Unsubscribe { sid, max: None });
-                        }
-                    }
-                } else if sid == MULTIPLEXER_SID {
+                let message = Message {
+                    subject,
+                    reply,
+                    payload,
+                    headers,
+                    status,
+                    description,
+                    length,
+                };
+                if sid == MULTIPLEXER_SID {
                     debug!("received message for multiplexer");
                     if let Some(multiplexer) = self.multiplexer.as_mut() {
-                        let maybe_token =
-                            subject.strip_prefix(multiplexer.prefix.as_ref()).to_owned();
+                        let maybe_token = message
+                            .subject
+                            .strip_prefix(multiplexer.prefix.as_ref())
+                            .to_owned();
 
                         if let Some(token) = maybe_token {
                             if let Some(sender) = multiplexer.senders.remove(token) {
                                 debug!("forwarding message to request with token {}", token);
-                                let message = Message {
-                                    subject,
-                                    reply,
-                                    payload,
-                                    headers,
-                                    status,
-                                    description,
-                                    length,
-                                };
-
                                 let _ = sender.send(message);
                             }
                         }
                     }
+                } else {
+                    self.deliver_to_subscription(sid, BoundedDelivery::Message(message));
                 }
+            }
+            ServerOp::Oversized { sid, delivery } => {
+                self.connector
+                    .connect_stats
+                    .in_messages
+                    .add(1, Ordering::Relaxed);
+                self.deliver_to_subscription(sid, BoundedDelivery::Oversized(delivery));
             }
             // TODO: we should probably update advertised server list here too.
             ServerOp::Info(info) => {
@@ -809,6 +836,37 @@ impl ConnectionHandler {
 
             _ => {
                 // TODO: don't ignore.
+            }
+        }
+    }
+
+    fn deliver_to_subscription(&mut self, sid: u64, delivery: BoundedDelivery) {
+        let Some(subscription) = self.subscriptions.get_mut(&sid) else {
+            return;
+        };
+        match subscription.sender.try_send(delivery) {
+            Ok(()) => {
+                subscription.delivered += 1;
+                if subscription
+                    .max
+                    .is_some_and(|max| subscription.delivered >= max)
+                {
+                    debug!("max messages reached for subscription {}", sid);
+                    self.subscriptions.remove(&sid);
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                debug!("slow consumer detected for subscription {}", sid);
+                self.connector
+                    .events_tx
+                    .try_send(Event::SlowConsumer(sid))
+                    .ok();
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                debug!("subscription {} channel closed", sid);
+                self.subscriptions.remove(&sid);
+                self.connection
+                    .enqueue_write_op(&ClientOp::Unsubscribe { sid, max: None });
             }
         }
     }
@@ -1280,18 +1338,14 @@ impl From<io::Error> for ConnectError {
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct Subscriber {
+pub struct Subscriber<T = Message> {
     sid: u64,
-    receiver: mpsc::Receiver<Message>,
+    receiver: mpsc::Receiver<T>,
     sender: mpsc::Sender<Command>,
 }
 
-impl Subscriber {
-    fn new(
-        sid: u64,
-        sender: mpsc::Sender<Command>,
-        receiver: mpsc::Receiver<Message>,
-    ) -> Subscriber {
+impl<T> Subscriber<T> {
+    fn new(sid: u64, sender: mpsc::Sender<Command>, receiver: mpsc::Receiver<T>) -> Self {
         Subscriber {
             sid,
             sender,
@@ -1412,7 +1466,7 @@ impl From<tokio::sync::mpsc::error::SendError<Command>> for UnsubscribeError {
     }
 }
 
-impl Drop for Subscriber {
+impl<T> Drop for Subscriber<T> {
     fn drop(&mut self) {
         self.receiver.close();
         tokio::spawn({
@@ -1428,8 +1482,8 @@ impl Drop for Subscriber {
     }
 }
 
-impl Stream for Subscriber {
-    type Item = Message;
+impl<T> Stream for Subscriber<T> {
+    type Item = T;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.receiver.poll_recv(cx)

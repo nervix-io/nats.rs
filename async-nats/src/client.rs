@@ -22,12 +22,14 @@ use crate::ServerInfo;
 
 use super::{header::HeaderMap, status::StatusCode, Command, Message, Subscriber};
 use crate::error::Error;
+use crate::{BoundedDelivery, SubscriptionSender};
 use bytes::Bytes;
 use futures_util::future::TryFutureExt;
 use futures_util::{Sink, SinkExt as _, StreamExt};
 use portable_atomic::AtomicU64;
 use regex::Regex;
 use std::fmt::Display;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -810,10 +812,38 @@ impl Client {
                 sid,
                 subject,
                 queue_group: None,
-                sender,
+                sender: SubscriptionSender::Plain(sender),
             })
             .await?;
 
+        Ok(Subscriber::new(sid, self.sender.clone(), receiver))
+    }
+
+    /// Subscribes to the inbox of a JetStream pull with a maximum delivery size.
+    ///
+    /// JetStream charges the original subject, acknowledgement subject, headers and payload
+    /// against the limit. When a delivery exceeds that total, the stream returns its metadata
+    /// as [`BoundedDelivery::Oversized`] as soon as its protocol line arrives. The connection
+    /// discards the body as it reads it. A status frame has no acknowledgement subject and is
+    /// not subject to the delivery limit.
+    pub async fn subscribe_with_jetstream_delivery_limit<S: ToSubject>(
+        &self,
+        subject: S,
+        limit: NonZeroUsize,
+    ) -> Result<Subscriber<BoundedDelivery>, SubscribeError> {
+        let subject = self
+            .validate_subscribe_subject(subject)
+            .map_err(|e| SubscribeError::with_source(SubscribeErrorKind::InvalidSubject, e))?;
+        let sid = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel(self.subscription_capacity);
+        self.sender
+            .send(Command::Subscribe {
+                sid,
+                subject,
+                queue_group: None,
+                sender: SubscriptionSender::Bounded { limit, sender },
+            })
+            .await?;
         Ok(Subscriber::new(sid, self.sender.clone(), receiver))
     }
 
@@ -859,7 +889,7 @@ impl Client {
                 sid,
                 subject,
                 queue_group: Some(queue_group),
-                sender,
+                sender: SubscriptionSender::Plain(sender),
             })
             .await?;
 
