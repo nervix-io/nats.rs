@@ -22,6 +22,7 @@ use base64::engine::Engine;
 use futures_util::Future;
 use std::fmt::Formatter;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 #[cfg(feature = "nkeys")]
 use std::path::Path;
 use std::{fmt, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -65,12 +66,19 @@ pub struct ConnectOptions {
     pub(crate) ignore_discovered_servers: bool,
     pub(crate) retain_servers_order: bool,
     pub(crate) read_buffer_capacity: u16,
+    pub(crate) receive_limit: Option<ReceiveLimit>,
     pub(crate) ordered_headers: bool,
     pub(crate) reconnect_delay_callback: Arc<dyn Fn(usize) -> Duration + Send + Sync + 'static>,
     pub(crate) auth_callback: Option<CallbackArg1<Vec<u8>, Result<Auth, AuthError>>>,
     pub(crate) skip_subject_validation: bool,
     pub(crate) local_address: Option<SocketAddr>,
     pub(crate) reconnect_to_server_callback: Option<ReconnectToServerCallback>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReceiveLimit {
+    pub(crate) bytes: NonZeroUsize,
+    pub(crate) on_exceeded: Arc<dyn Fn(crate::ReceiveLimitExceeded) + Send + Sync>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -91,6 +99,10 @@ impl fmt::Debug for ConnectOptions {
             .entry(&"inbox_prefix", &self.inbox_prefix)
             .entry(&"retry_on_initial_connect", &self.retry_on_initial_connect)
             .entry(&"read_buffer_capacity", &self.read_buffer_capacity)
+            .entry(
+                &"max_receive_bytes",
+                &self.receive_limit.as_ref().map(|limit| limit.bytes),
+            )
             .entry(&"skip_subject_validation", &self.skip_subject_validation)
             .finish()
     }
@@ -119,6 +131,7 @@ impl Default for ConnectOptions {
             ignore_discovered_servers: false,
             retain_servers_order: false,
             read_buffer_capacity: 65535,
+            receive_limit: None,
             ordered_headers: false,
             reconnect_delay_callback: Arc::new(|attempts| {
                 connector::reconnect_delay_callback_default(attempts)
@@ -1015,6 +1028,23 @@ impl ConnectOptions {
     /// ```
     pub fn read_buffer_capacity(mut self, size: u16) -> ConnectOptions {
         self.read_buffer_capacity = size;
+        self
+    }
+
+    /// Limits the bytes of each incoming NATS protocol frame, including its line, headers,
+    /// payload and terminators. It applies from the first server frame on every connection.
+    ///
+    /// On a violation the client stops without reconnecting and invokes `on_exceeded` once.
+    /// The callback runs on the connection task and must return promptly.
+    pub fn max_receive_bytes(
+        mut self,
+        maximum: NonZeroUsize,
+        on_exceeded: impl Fn(crate::ReceiveLimitExceeded) + Send + Sync + 'static,
+    ) -> ConnectOptions {
+        self.receive_limit = Some(ReceiveLimit {
+            bytes: maximum,
+            on_exceeded: Arc::new(on_exceeded),
+        });
         self
     }
 

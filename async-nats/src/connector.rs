@@ -13,11 +13,11 @@
 
 use crate::auth::Auth;
 use crate::client::Statistics;
-use crate::connection::Connection;
 use crate::connection::State;
 #[cfg(feature = "websockets")]
 use crate::connection::WebSocketAdapter;
-use crate::options::CallbackArg1;
+use crate::connection::{AsyncReadWrite, Connection};
+use crate::options::{CallbackArg1, ReceiveLimit};
 use crate::tls;
 use crate::AuthError;
 use crate::ClientError;
@@ -26,7 +26,6 @@ use crate::ConnectError;
 use crate::ConnectErrorKind;
 use crate::ConnectInfo;
 use crate::Event;
-use crate::Protocol;
 use crate::ServerAddr;
 use crate::ServerError;
 use crate::ServerInfo;
@@ -35,6 +34,7 @@ use crate::SocketAddr;
 use crate::ToServerAddrs;
 use crate::LANG;
 use crate::VERSION;
+use crate::{Protocol, ReceiveLimitExceeded};
 #[cfg(feature = "nkeys")]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 #[cfg(feature = "nkeys")]
@@ -149,6 +149,7 @@ pub(crate) struct ConnectorOptions {
     pub(crate) ignore_discovered_servers: bool,
     pub(crate) retain_servers_order: bool,
     pub(crate) read_buffer_capacity: u16,
+    pub(crate) receive_limit: Option<ReceiveLimit>,
     pub(crate) ordered_headers: bool,
     pub(crate) reconnect_delay_callback: Arc<dyn Fn(usize) -> Duration + Send + Sync + 'static>,
     pub(crate) auth_callback: Option<CallbackArg1<Vec<u8>, Result<Auth, AuthError>>>,
@@ -247,6 +248,26 @@ impl Connector {
         self.servers.to_vec()
     }
 
+    pub(crate) fn receive_limit_exceeded(&self, error: ReceiveLimitExceeded) {
+        self.state_tx.send_replace(State::Disconnected);
+        if let Some(limit) = &self.options.receive_limit {
+            (limit.on_exceeded)(error);
+        }
+    }
+
+    fn connection(
+        &self,
+        stream: Box<dyn AsyncReadWrite>,
+        read_buffer_capacity: usize,
+    ) -> Connection {
+        let maximum = self.options.receive_limit.as_ref().map(|limit| limit.bytes);
+        let capacity = match maximum {
+            Some(maximum) => read_buffer_capacity.min(maximum.get()),
+            None => read_buffer_capacity,
+        };
+        Connection::new(stream, capacity, self.connect_stats.clone()).with_receive_limit(maximum)
+    }
+
     pub(crate) async fn connect(&mut self) -> Result<(ServerInfo, Connection), ConnectError> {
         loop {
             match self.try_connect().await {
@@ -260,6 +281,7 @@ impl Connector {
                             error,
                         ))
                     }
+                    ConnectErrorKind::ReceiveLimit(_) => return Err(error),
                     other => {
                         self.events_tx
                             .try_send(Event::ClientError(ClientError::Other(other.to_string())))
@@ -307,7 +329,8 @@ impl Connector {
                         Ok(result) => return Ok(result),
                         Err(inner) => match inner.kind() {
                             ConnectErrorKind::AuthorizationViolation
-                            | ConnectErrorKind::Authentication => return Err(inner),
+                            | ConnectErrorKind::Authentication
+                            | ConnectErrorKind::ReceiveLimit(_) => return Err(inner),
                             _ => {
                                 tracing::debug!(
                                     server = ?target.addr,
@@ -370,7 +393,9 @@ impl Connector {
             match self.try_connect_to_server(&entry.addr).await {
                 Ok(result) => return Ok(result),
                 Err(inner) => match inner.kind() {
-                    ConnectErrorKind::AuthorizationViolation | ConnectErrorKind::Authentication => {
+                    ConnectErrorKind::AuthorizationViolation
+                    | ConnectErrorKind::Authentication
+                    | ConnectErrorKind::ReceiveLimit(_) => {
                         return Err(inner);
                     }
                     _ => {
@@ -443,6 +468,10 @@ impl Connector {
                 }
 
                 Ok(Err(inner)) => {
+                    if let ConnectErrorKind::ReceiveLimit(error) = inner.kind() {
+                        self.receive_limit_exceeded(error);
+                        return Err(inner);
+                    }
                     // Update per-server state on failure.
                     if let Some(entry) = self.servers.iter_mut().find(|s| s.addr == *server_addr) {
                         entry.failed_attempts += 1;
@@ -494,7 +523,7 @@ impl Connector {
                     .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
 
                 let con = WebSocketAdapter::new(ws.0);
-                Connection::new(Box::new(con), 0, self.connect_stats.clone())
+                self.connection(Box::new(con), 0)
             }
             #[cfg(feature = "websockets")]
             "wss" => {
@@ -513,7 +542,7 @@ impl Connector {
                     .await
                     .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
                 let con = WebSocketAdapter::new(ws.0);
-                Connection::new(Box::new(con), 0, self.connect_stats.clone())
+                self.connection(Box::new(con), 0)
             }
             _ => {
                 let tcp_stream = if let Some(local_addr) = self.options.local_address {
@@ -531,10 +560,9 @@ impl Connector {
                 };
                 tcp_stream.set_nodelay(true)?;
 
-                Connection::new(
+                self.connection(
                     Box::new(tcp_stream),
                     self.options.read_buffer_capacity.into(),
-                    self.connect_stats.clone(),
                 )
             }
         };
@@ -555,11 +583,7 @@ impl Connector {
                 .connect(domain.to_owned(), connection.stream)
                 .await?;
 
-            Ok::<Connection, ConnectError>(Connection::new(
-                Box::new(tls_stream),
-                0,
-                self.connect_stats.clone(),
-            ))
+            Ok::<Connection, ConnectError>(self.connection(Box::new(tls_stream), 0))
         };
 
         // If `tls_first` was set, establish TLS connection before getting INFO.
