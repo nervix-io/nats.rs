@@ -14,6 +14,7 @@
 //! A Core NATS message.
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroUsize;
 
 use crate::header::HeaderMap;
 use crate::status::StatusCode;
@@ -37,6 +38,32 @@ pub struct Message {
     pub description: Option<String>,
 
     pub length: usize,
+}
+
+/// A delivery read by a subscription that limits JetStream message size.
+#[derive(Clone, Debug)]
+pub enum BoundedDelivery {
+    /// The complete message, or a JetStream status without an acknowledgement subject.
+    Message(Message),
+    /// The message body is being discarded. Only its addressing and sizes are available.
+    Oversized(OversizedDelivery),
+}
+
+/// The information available from the line that announces an oversized JetStream delivery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OversizedDelivery {
+    /// The original published subject.
+    pub subject: Subject,
+    /// The JetStream acknowledgement subject of this delivery.
+    pub reply: Subject,
+    /// Serialized header bytes.
+    pub header_bytes: usize,
+    /// Payload bytes.
+    pub payload_bytes: usize,
+    /// The subject, reply, headers and payload size, as counted by JetStream.
+    pub length: usize,
+    /// The subscription limit that the delivery exceeded.
+    pub limit: NonZeroUsize,
 }
 
 /// An outbound message to be published.
