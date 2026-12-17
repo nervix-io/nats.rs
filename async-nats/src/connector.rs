@@ -255,6 +255,22 @@ impl Connector {
         }
     }
 
+    /// Refuses a server whose `INFO` announces a larger `max_payload` than the client's receive
+    /// limit, when the client has one. An announcement equal to the limit is accepted.
+    pub(crate) fn check_announced(&self, info: &ServerInfo) -> Result<(), ReceiveLimitExceeded> {
+        let Some(limit) = &self.options.receive_limit else {
+            return Ok(());
+        };
+        let maximum = limit.bytes.get();
+        if info.max_payload > maximum {
+            return Err(ReceiveLimitExceeded::Announced {
+                announced: info.max_payload,
+                maximum,
+            });
+        }
+        Ok(())
+    }
+
     fn connection(
         &self,
         stream: Box<dyn AsyncReadWrite>,
@@ -618,6 +634,11 @@ impl Connector {
                 ));
             }
         };
+
+        // Refuse a server announcing larger messages than the client receives before the client
+        // sends CONNECT, so the connection is never used.
+        self.check_announced(&info)
+            .map_err(|error| ConnectError::new(ConnectErrorKind::ReceiveLimit(error)))?;
 
         // If `tls_first` was not set, establish TLS connection if it is required.
         if !self.options.tls_first

@@ -129,7 +129,7 @@ impl Connection {
         if let Some(maximum) = maximum {
             let maximum = maximum.get();
             if required > maximum as u128 {
-                let error = ReceiveLimitExceeded { required, maximum };
+                let error = ReceiveLimitExceeded::Frame { required, maximum };
                 return Err(io::Error::new(io::ErrorKind::InvalidData, error));
             }
         }
@@ -1043,8 +1043,13 @@ mod read_op {
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<crate::ReceiveLimitExceeded>())
                 .expect("the driver reports both frame sizes");
-            assert_eq!(fault.maximum, 100);
-            assert_eq!(fault.required, line.len() as u128 + 91 + 2);
+            assert_eq!(
+                *fault,
+                crate::ReceiveLimitExceeded::Frame {
+                    required: line.len() as u128 + 91 + 2,
+                    maximum: 100,
+                }
+            );
         }
     }
 
@@ -1068,15 +1073,66 @@ mod read_op {
             .unwrap()
             .downcast_ref::<crate::ReceiveLimitExceeded>()
             .unwrap();
-        assert_eq!(fault.maximum, maximum.get());
-        assert_eq!(fault.required, maximum.get() as u128 + 1);
+        assert_eq!(
+            *fault,
+            crate::ReceiveLimitExceeded::Frame {
+                required: maximum.get() as u128 + 1,
+                maximum: maximum.get(),
+            }
+        );
         assert!(connection.read_buf.capacity() <= maximum.get());
     }
 
-    #[tokio::test]
-    async fn a_broker_increase_cannot_raise_the_client_receive_limit() {
-        use std::time::Duration;
+    /// Plays a server that greets a client with an `INFO` announcing `max_payload` and answers
+    /// its `CONNECT` and `PING`.
+    async fn greet_client(
+        stream: tokio::net::TcpStream,
+        max_payload: usize,
+    ) -> tokio::io::BufReader<tokio::net::TcpStream> {
         use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut stream = BufReader::new(stream);
+        stream
+            .get_mut()
+            .write_all(format!("INFO {{\"max_payload\":{max_payload}}}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("CONNECT "));
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "PING\r\n");
+        stream.get_mut().write_all(b"PONG\r\n").await.unwrap();
+        stream
+    }
+
+    /// Reads what the client sends until it closes the connection. Only pings may arrive.
+    async fn read_until_closed(stream: &mut tokio::io::BufReader<tokio::net::TcpStream>) {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 {
+                return;
+            }
+            assert_eq!(line, "PING\r\n");
+        }
+    }
+
+    /// The client opens no further connection, which would arrive at once with the default
+    /// reconnect delay.
+    async fn assert_no_reconnect(listener: &tokio::net::TcpListener) {
+        use std::time::Duration;
+
+        let reconnect = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        assert!(reconnect.is_err(), "a stopped client must not reconnect");
+    }
+
+    #[tokio::test]
+    async fn a_frame_above_the_receive_limit_ends_the_client_whatever_the_server_announced() {
+        use std::time::Duration;
         use tokio::net::TcpListener;
         use tokio::sync::{mpsc, oneshot};
         use tokio::time::timeout;
@@ -1086,33 +1142,16 @@ mod read_op {
         let (start, ready) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            stream
-                .get_mut()
-                .write_all(b"INFO {\"max_payload\":32}\r\n")
-                .await
-                .unwrap();
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("CONNECT "));
-            line.clear();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "PING\r\n");
-            stream.get_mut().write_all(b"PONG\r\n").await.unwrap();
+            let mut stream = greet_client(stream, 32).await;
             ready.await.unwrap();
+            // An announcement of exactly the limit is accepted, and cannot raise it.
             stream
                 .get_mut()
-                .write_all(b"INFO {\"max_payload\":4096}\r\nMSG orders 1 256\r\n")
+                .write_all(b"INFO {\"max_payload\":128}\r\nMSG orders 1 256\r\n")
                 .await
                 .unwrap();
             // A client which waits for the body will never close, because the broker does not send it.
-            loop {
-                line.clear();
-                if stream.read_line(&mut line).await.unwrap() == 0 {
-                    break;
-                }
-                assert_eq!(line, "PING\r\n");
-            }
+            read_until_closed(&mut stream).await;
         });
 
         let maximum = NonZeroUsize::new(128).unwrap();
@@ -1128,14 +1167,240 @@ mod read_op {
             .await
             .expect("the size line must end the client")
             .expect("a typed limit violation must be reported");
-        assert_eq!(fault.maximum, 128);
-        assert_eq!(fault.required, 276);
+        assert_eq!(
+            fault,
+            crate::ReceiveLimitExceeded::Frame {
+                required: 276,
+                maximum: 128,
+            }
+        );
         timeout(Duration::from_secs(5), server)
             .await
             .expect("the server must see the connection close")
             .unwrap();
         assert_eq!(client.connection_state(), super::State::Disconnected);
         assert!(client.flush().await.is_err());
+        assert!(violations.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_announcing_more_than_the_receive_limit_is_refused_before_the_login() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"INFO {\"max_payload\":129}\r\n")
+                .await
+                .unwrap();
+            let mut sent = Vec::new();
+            stream.read_to_end(&mut sent).await.unwrap();
+            assert!(
+                sent.is_empty(),
+                "a refused server must not see the client's CONNECT: {sent:?}"
+            );
+        });
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let error = crate::ConnectOptions::new()
+            .max_receive_bytes(NonZeroUsize::new(128).unwrap(), move |error| {
+                exceeded.send(error).unwrap()
+            })
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap_err();
+        let fault = crate::ReceiveLimitExceeded::Announced {
+            announced: 129,
+            maximum: 128,
+        };
+        assert_eq!(error.kind(), crate::ConnectErrorKind::ReceiveLimit(fault));
+        assert_eq!(violations.recv().await.unwrap(), fault);
+        assert!(violations.recv().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_to_a_server_announcing_more_than_the_receive_limit_ends_the_client() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (start, ready) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = greet_client(stream, 64).await;
+            ready.await.unwrap();
+            // The server restarts with a larger limit.
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"INFO {\"max_payload\":4096}\r\n")
+                .await
+                .unwrap();
+            let mut sent = Vec::new();
+            stream.read_to_end(&mut sent).await.unwrap();
+            assert!(
+                sent.is_empty(),
+                "a refused server must not see the client's CONNECT: {sent:?}"
+            );
+            assert_no_reconnect(&listener).await;
+        });
+
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let client = crate::ConnectOptions::new()
+            .max_receive_bytes(NonZeroUsize::new(128).unwrap(), move |error| {
+                exceeded.send(error).unwrap()
+            })
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap();
+        start.send(()).unwrap();
+
+        let fault = timeout(Duration::from_secs(5), violations.recv())
+            .await
+            .expect("the reconnection must end the client")
+            .expect("a typed limit violation must be reported");
+        assert_eq!(
+            fault,
+            crate::ReceiveLimitExceeded::Announced {
+                announced: 4096,
+                maximum: 128,
+            }
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must see the client stop")
+            .unwrap();
+        assert_eq!(client.connection_state(), super::State::Disconnected);
+        assert!(client.flush().await.is_err());
+        assert!(violations.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_updated_info_announcing_more_than_the_receive_limit_ends_the_client() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (start, ready) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = greet_client(stream, 32).await;
+            ready.await.unwrap();
+            // The frame after the update would exceed the limit too, but the client ends at the
+            // update and never reads it.
+            stream
+                .get_mut()
+                .write_all(b"INFO {\"max_payload\":4096}\r\nMSG orders 1 256\r\n")
+                .await
+                .unwrap();
+            read_until_closed(&mut stream).await;
+            assert_no_reconnect(&listener).await;
+        });
+
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let client = crate::ConnectOptions::new()
+            .max_receive_bytes(NonZeroUsize::new(128).unwrap(), move |error| {
+                exceeded.send(error).unwrap()
+            })
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap();
+        start.send(()).unwrap();
+
+        let fault = timeout(Duration::from_secs(5), violations.recv())
+            .await
+            .expect("the updated INFO must end the client")
+            .expect("a typed limit violation must be reported");
+        assert_eq!(
+            fault,
+            crate::ReceiveLimitExceeded::Announced {
+                announced: 4096,
+                maximum: 128,
+            }
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must see the client stop")
+            .unwrap();
+        assert_eq!(client.connection_state(), super::State::Disconnected);
+        assert!(client.flush().await.is_err());
+        assert!(violations.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_announcing_exactly_the_receive_limit_is_accepted() {
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = greet_client(stream, 128).await;
+            let mut line = String::new();
+            let sid = loop {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                if let Some(sid) = line.strip_prefix("SUB orders ") {
+                    break sid.trim_end().to_owned();
+                }
+                assert_eq!(line, "PING\r\n");
+            };
+            // The update announces the limit again, and the message after it is delivered.
+            stream
+                .get_mut()
+                .write_all(
+                    format!("INFO {{\"max_payload\":128}}\r\nMSG orders {sid} 2\r\nok\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // The client may unsubscribe and ping before it closes.
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        });
+
+        let (exceeded, mut violations) = mpsc::unbounded_channel();
+        let client = crate::ConnectOptions::new()
+            .max_receive_bytes(NonZeroUsize::new(128).unwrap(), move |error| {
+                exceeded.send(error).unwrap()
+            })
+            .connect(format!("nats://{address}"))
+            .await
+            .unwrap();
+        let mut subscriber = client.subscribe("orders").await.unwrap();
+        let message = timeout(Duration::from_secs(5), subscriber.next())
+            .await
+            .expect("the message after the update must arrive")
+            .expect("the subscription stays open");
+        assert_eq!(&message.payload[..], b"ok");
+        assert_eq!(client.connection_state(), super::State::Connected);
+        assert!(violations.try_recv().is_err());
+        drop(subscriber);
+        drop(client);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must see the client close")
+            .unwrap();
         assert!(violations.recv().await.is_none());
     }
 
@@ -1162,14 +1427,12 @@ mod read_op {
             .connect(format!("nats://{address}"))
             .await
             .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            crate::ConnectErrorKind::ReceiveLimit(crate::ReceiveLimitExceeded {
-                maximum: 128,
-                required: 129,
-            })
-        );
-        assert_eq!(violations.recv().await.unwrap().maximum, 128);
+        let fault = crate::ReceiveLimitExceeded::Frame {
+            required: 129,
+            maximum: 128,
+        };
+        assert_eq!(error.kind(), crate::ConnectErrorKind::ReceiveLimit(fault));
+        assert_eq!(violations.recv().await.unwrap(), fault);
         assert!(violations.recv().await.is_none());
         server.await.unwrap();
     }
