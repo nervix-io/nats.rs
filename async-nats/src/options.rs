@@ -1034,6 +1034,12 @@ impl ConnectOptions {
     /// Limits the bytes of each incoming NATS protocol frame, including its line, headers,
     /// payload and terminators. It applies from the first server frame on every connection.
     ///
+    /// A server whose `INFO` announces a `max_payload` above `maximum` violates the limit too:
+    /// in the `INFO` that opens a connection, before the client sends `CONNECT`, and in an `INFO`
+    /// the server sends later on an open connection. An announcement equal to `maximum` is
+    /// accepted. `max_payload` counts a message's headers and payload but not its protocol line,
+    /// so the frame limit still applies to a message within the announced size.
+    ///
     /// On a violation the client stops without reconnecting and invokes `on_exceeded` once.
     /// The callback runs on the connection task and must return promptly.
     pub fn max_receive_bytes(

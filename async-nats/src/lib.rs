@@ -549,6 +549,7 @@ impl ConnectionHandler {
 
         enum ExitReason {
             Disconnected(Option<io::Error>),
+            ReceiveLimitExceeded(ReceiveLimitExceeded),
             ReconnectRequested,
             Closed,
         }
@@ -613,7 +614,9 @@ impl ConnectionHandler {
                     match handler.connection.poll_read_op(cx, &delivery_limit) {
                         Poll::Pending => break,
                         Poll::Ready(Ok(Some(server_op))) => {
-                            self.handler.handle_server_op(server_op);
+                            if let Err(fault) = self.handler.handle_server_op(server_op) {
+                                return Poll::Ready(ExitReason::ReceiveLimitExceeded(fault));
+                            }
                         }
                         Poll::Ready(Ok(None)) => {
                             return Poll::Ready(ExitReason::Disconnected(None))
@@ -742,6 +745,10 @@ impl ConnectionHandler {
                     };
                     debug!("reconnected");
                 }
+                ExitReason::ReceiveLimitExceeded(fault) => {
+                    self.connector.receive_limit_exceeded(fault);
+                    break;
+                }
                 ExitReason::Closed => {
                     // Safe to ignore result as we're shutting down anyway
                     self.connector.events_tx.try_send(Event::Closed).ok();
@@ -759,7 +766,10 @@ impl ConnectionHandler {
         }
     }
 
-    fn handle_server_op(&mut self, server_op: ServerOp) {
+    /// Handles one operation the server sent. An updated `INFO` announcing a `max_payload` above
+    /// the client's receive limit is refused: the caller then ends the client before handling
+    /// anything the server sent after it.
+    fn handle_server_op(&mut self, server_op: ServerOp) -> Result<(), ReceiveLimitExceeded> {
         self.ping_interval.reset();
 
         match server_op {
@@ -832,6 +842,7 @@ impl ConnectionHandler {
             // TODO: we should probably update advertised server list here too.
             ServerOp::Info(info) => {
                 debug!("received INFO: server_id={}", info.server_id);
+                self.connector.check_announced(&info)?;
                 if info.lame_duck_mode {
                     debug!("server in lame duck mode");
                     self.connector.events_tx.try_send(Event::LameDuckMode).ok();
@@ -842,6 +853,7 @@ impl ConnectionHandler {
                 // TODO: don't ignore.
             }
         }
+        Ok(())
     }
 
     fn deliver_to_subscription(&mut self, sid: u64, delivery: BoundedDelivery) {
@@ -1284,16 +1296,30 @@ pub async fn connect<A: ToServerAddrs>(addrs: A) -> Result<Client, ConnectError>
     connect_with_options(addrs, ConnectOptions::default()).await
 }
 
-/// An incoming frame cannot fit within the configured receive limit.
+/// The server, or a frame it sent, went past the receive limit set with
+/// [`ConnectOptions::max_receive_bytes`].
 ///
-/// For an unfinished protocol line, `required` is the smallest size the full frame could have.
-/// For a message with a declared size it is the complete size of the frame.
+/// The client stops on either without reconnecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReceiveLimitExceeded {
-    /// The number of bytes the frame needs.
-    pub required: u128,
-    /// The client-side limit, in bytes.
-    pub maximum: usize,
+pub enum ReceiveLimitExceeded {
+    /// An incoming frame cannot fit within the limit.
+    ///
+    /// For an unfinished protocol line, `required` is the smallest size the full frame could
+    /// have. For a message with a declared size it is the complete size of the frame.
+    Frame {
+        /// The number of bytes the frame needs.
+        required: u128,
+        /// The client-side limit, in bytes.
+        maximum: usize,
+    },
+    /// The server's `INFO` announced a `max_payload` above the limit, either when a connection
+    /// opened, before the client sent `CONNECT`, or later on an open connection.
+    Announced {
+        /// The `max_payload` the server announced, in bytes.
+        announced: usize,
+        /// The client-side limit, in bytes.
+        maximum: usize,
+    },
 }
 
 impl ReceiveLimitExceeded {
@@ -1304,11 +1330,18 @@ impl ReceiveLimitExceeded {
 
 impl Display for ReceiveLimitExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "incoming NATS frame requires {} bytes, exceeding the client limit of {} bytes",
-            self.required, self.maximum,
-        )
+        match self {
+            Self::Frame { required, maximum } => write!(
+                f,
+                "incoming NATS frame requires {required} bytes, exceeding the client limit of \
+                 {maximum} bytes",
+            ),
+            Self::Announced { announced, maximum } => write!(
+                f,
+                "NATS server announced a max_payload of {announced} bytes, exceeding the client \
+                 limit of {maximum} bytes",
+            ),
+        }
     }
 }
 
@@ -1332,7 +1365,8 @@ pub enum ConnectErrorKind {
     Io,
     /// Reached the maximum number of reconnects.
     MaxReconnects,
-    /// A frame read during the handshake exceeded the client receive limit.
+    /// During the handshake, a frame exceeded the client receive limit or the server announced a
+    /// `max_payload` above it.
     ReceiveLimit(ReceiveLimitExceeded),
 }
 
